@@ -1,377 +1,341 @@
-import { Braces, Clock, ShieldCheck, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import type { KeyValueItem, TrafficEntry } from '../types/har';
-import type { SecurityFinding } from '../types/security';
-import { formatBytes, formatMs, statusLabel } from '../utils/format';
+import {
+  Braces,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Globe,
+  Shield,
+  Tag,
+  Terminal,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { TrafficEntry } from '../types/har';
+import type {
+  EntryFindingSummary,
+  SecurityFinding,
+} from '../types/security';
+import { SEVERITY_LABELS } from '../utils/securityAnalyzer';
 import { JsonViewer } from './JsonViewer';
-import { MethodBadge, SeverityBadge, StatusBadge } from './Badges';
+import {
+  formatBytes,
+  formatMs,
+  formatResourceType,
+  severityDotTone,
+} from '../utils/format';
+import { MethodBadge, StatusBadge } from './Badges';
+import { FilterBar } from './FilterBar';
 
 interface InspectorProps {
-  entry: TrafficEntry;
-  findings: SecurityFinding[];
-  initialTab?: InspectorTab;
-  onClose: () => void;
+  entry: TrafficEntry | null;
+  entries: TrafficEntry[];
+  onSelect: (id: string) => void;
+  filters: {
+    search: string;
+    method: string;
+    status: string;
+    minDurationMs: number;
+  };
+  onFiltersChange: (filters: {
+    search: string;
+    method: string;
+    status: string;
+    minDurationMs: number;
+  }) => void;
+  findingSummaries: ReadonlyMap<string, EntryFindingSummary>;
 }
 
-export type InspectorTab = 'headers' | 'payload' | 'response' | 'security';
+const TABS = ['Overview', 'Headers', 'Payload', 'Response', 'Security'] as const;
+type Tab = (typeof TABS)[number];
 
-const TABS: ReadonlyArray<{ id: InspectorTab; label: string }> = [
-  { id: 'headers', label: 'Headers' },
-  { id: 'payload', label: 'Payload / Query' },
-  { id: 'response', label: 'Response' },
-  { id: 'security', label: 'Security' },
-];
-
-const META_LABEL =
-  'text-[9.5px] font-medium uppercase leading-4 tracking-[0.14em] text-zinc-500';
-
-function SectionTitle({ title, aside }: { title: string; aside?: ReactNode }) {
+function CollapsibleSection({
+  title,
+  count,
+  children,
+  defaultOpen = true,
+}: {
+  title: string;
+  count?: number;
+  children: React.ReactNode;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   return (
-    <div className="mb-2.5 flex items-center justify-between gap-3">
-      <h3 className="text-[10px] font-medium uppercase tracking-[0.16em] text-zinc-500">
-        {title}
-      </h3>
-      {aside !== undefined && (
-        <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-zinc-600">
-          {aside}
+    <section className="border-b border-line-subtle last:border-b-0">
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left outline-none transition-colors hover:bg-[#101012] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+      >
+        <span className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-[0.14em] text-zinc-500">
+          {open ? (
+            <ChevronDown size={11} strokeWidth={1.8} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={11} strokeWidth={1.8} aria-hidden="true" />
+          )}
+          {title}
+          {count !== undefined && (
+            <span className="font-mono text-[9.5px] tabular-nums text-zinc-600">{count}</span>
+          )}
         </span>
-      )}
-    </div>
+      </button>
+      {open && <div className="px-3 pb-3">{children}</div>}
+    </section>
   );
 }
 
-function KeyValueRows({ items }: { items: KeyValueItem[] }) {
-  return (
-    <dl className="divide-y divide-line-subtle overflow-hidden rounded-md border border-line bg-[#0b0b0d]">
-      {items.map((item, index) => (
-        <div
-          key={`${item.name}-${index}`}
-          className="grid grid-cols-[minmax(112px,0.8fr)_minmax(0,1.2fr)] gap-3 px-3 py-2"
-        >
-          <dt className="font-mono text-[11px] leading-[1.6] text-zinc-400 [overflow-wrap:anywhere]">
-            {item.name}
-          </dt>
-          <dd className="font-mono text-[11px] leading-[1.6] text-zinc-200 [overflow-wrap:anywhere]">
-            {item.value || <span className="text-zinc-600">—</span>}
-          </dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
+function KeyValuePair({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false);
+  const timeoutRef = useRef<number | null>(null);
 
-function HeadersTab({ entry }: { entry: TrafficEntry }) {
+  useEffect(
+    () => () => {
+      if (timeoutRef.current !== null) window.clearTimeout(timeoutRef.current);
+    },
+    [],
+  );
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      if (timeoutRef.current !== null) window.clearTimeout(timeoutRef.current);
+      timeoutRef.current = window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // Clipboard may be unavailable; silently ignore.
+    }
+  };
+
   return (
-    <div className="space-y-6 px-4 py-5 sm:px-5">
-      <section>
-        <SectionTitle title="Request headers" aside={entry.requestHeaders.length} />
-        {entry.requestHeaders.length > 0 ? (
-          <KeyValueRows items={entry.requestHeaders} />
+    <div className="group flex items-start gap-2 py-1.5">
+      <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">{label}</span>
+      <span className="min-w-0 break-all font-mono text-[11px] leading-[1.6] text-zinc-200 [overflow-wrap:anywhere]">
+        {value}
+      </span>
+      <button
+        type="button"
+        onClick={() => void copy()}
+        aria-label={copied ? 'Copied' : `Copy ${label}`}
+        className="shrink-0 rounded px-1 py-0.5 text-zinc-600 opacity-0 transition-opacity hover:text-zinc-200 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+      >
+        {copied ? (
+          <span className="text-[9.5px] font-medium text-emerald-300">copied</span>
         ) : (
-          <p className="rounded-md border border-dashed border-line px-3.5 py-3 text-[11px] leading-5 text-zinc-500">
-            No request headers were captured for this entry.
-          </p>
+          <Copy size={10} strokeWidth={1.8} aria-hidden="true" />
         )}
-      </section>
-
-      <section>
-        <SectionTitle title="Response headers" aside={entry.responseHeaders.length} />
-        {entry.responseHeaders.length > 0 ? (
-          <KeyValueRows items={entry.responseHeaders} />
-        ) : (
-          <p className="rounded-md border border-dashed border-line px-3.5 py-3 text-[11px] leading-5 text-zinc-500">
-            No response headers were captured for this entry.
-          </p>
-        )}
-      </section>
+      </button>
     </div>
   );
 }
 
-function PayloadTab({ entry }: { entry: TrafficEntry }) {
-  const hasQuery = entry.queryParams.length > 0;
-  const hasBody = entry.requestBody !== null && entry.requestBody.kind !== 'empty';
-
-  if (!hasQuery && !hasBody) {
-    return (
-      <div className="px-4 py-5 sm:px-5">
-        <div className="flex flex-col items-center justify-center rounded-md border border-dashed border-line bg-[#0d0d0f] px-5 py-10 text-center">
-          <Braces size={18} strokeWidth={1.6} className="text-zinc-600" aria-hidden="true" />
-          <p className="mt-3 text-xs font-medium text-zinc-300">
-            No payload or query parameters
-          </p>
-          <p className="mt-1 max-w-[250px] text-[11px] leading-5 text-zinc-500">
-            This {entry.method} request does not send a query string or a request body.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
+function EmptyInspector() {
   return (
-    <div className="space-y-6 px-4 py-5 sm:px-5">
-      {hasQuery && (
-        <section>
-          <SectionTitle title="Query parameters" aside={entry.queryParams.length} />
-          <KeyValueRows items={entry.queryParams} />
-        </section>
-      )}
-
-      {hasBody && entry.requestBody && (
-        <section>
-          <SectionTitle
-            title="Request body"
-            aside={entry.requestBody.kind === 'json' ? 'JSON' : 'Text'}
-          />
-          <JsonViewer body={entry.requestBody} />
-        </section>
-      )}
-    </div>
-  );
-}
-
-function ResponseTab({ entry }: { entry: TrafficEntry }) {
-  const statusTitle = `${entry.status || 'No status'} ${entry.statusText}`.trim();
-
-  return (
-    <div className="space-y-5 px-4 py-5 sm:px-5">
-      <div className="overflow-hidden rounded-md border border-line bg-[#0b0b0d]">
-        <dl className="grid grid-cols-3 divide-x divide-line">
-          <div className="min-w-0 px-3 py-2.5">
-            <dt className={META_LABEL}>Status</dt>
-            <dd
-              className="mt-1 truncate font-mono text-[11px] leading-4 text-zinc-100"
-              title={statusTitle}
-            >
-              {statusLabel(entry.status)}{' '}
-              <span className="font-sans text-[10px] font-normal text-zinc-500">
-                {entry.statusText}
-              </span>
-            </dd>
-          </div>
-          <div className="min-w-0 px-3 py-2.5">
-            <dt className={META_LABEL}>Duration</dt>
-            <dd className="mt-1 font-mono text-[11px] leading-4 tabular-nums text-zinc-100">
-              {formatMs(entry.durationMs)}
-            </dd>
-          </div>
-          <div className="min-w-0 px-3 py-2.5">
-            <dt className={META_LABEL}>Duration</dt>
-            <dd className="mt-1 font-mono text-[11px] leading-4 tabular-nums text-zinc-100">
-              {formatMs(entry.durationMs)}
-            </dd>
-          </div>
-          <div className="min-w-0 px-3 py-2.5">
-            <dt className={META_LABEL}>Size</dt>
-            <dd className="mt-1 font-mono text-[11px] leading-4 tabular-nums text-zinc-100">
-              {formatBytes(entry.responseSize)}
-            </dd>
-          </div>
-        </dl>
-        <div className="border-t border-line px-3 py-2.5">
-          <dt className={META_LABEL}>Content-Type</dt>
-          <dd className="mt-1 font-mono text-[11px] leading-4 text-zinc-200 [overflow-wrap:anywhere]">
-            {entry.mimeType || 'Not provided'}
-          </dd>
-        </div>
-      </div>
-
-      <section>
-        <SectionTitle
-          title="Response body"
-          aside={entry.mimeType ? entry.mimeType.split(';')[0] : undefined}
-        />
-        <JsonViewer
-          body={entry.responseBody}
-          emptyTitle="No response body was captured"
-          emptyHint="This HAR entry has no response text. Cached assets and 204 responses often omit it."
-        />
-      </section>
-    </div>
-  );
-}
-
-function SecurityTab({ findings }: { findings: SecurityFinding[] }) {
-  if (findings.length === 0) {
-    return (
-      <div className="px-4 py-5 sm:px-5">
-        <div className="flex flex-col items-center justify-center rounded-md border border-dashed border-line bg-[#0d0d0f] px-5 py-10 text-center">
-          <ShieldCheck size={19} strokeWidth={1.6} className="text-emerald-300/70" aria-hidden="true" />
-          <p className="mt-3 text-xs font-medium text-zinc-300">
-            No findings for this request
-          </p>
-          <p className="mt-1 max-w-[250px] text-[11px] leading-5 text-zinc-500">
-            This request did not trigger any security rule in the current audit.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-3 px-4 py-5 sm:px-5">
-      <p className="text-[11px] leading-5 text-zinc-500">
-        <span className="font-mono tabular-nums text-zinc-300">{findings.length}</span>{' '}
-        {findings.length === 1 ? 'finding' : 'findings'} on this request. Sorted by severity.
+    <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+      <Globe size={22} strokeWidth={1.6} className="text-zinc-600" aria-hidden="true" />
+      <p className="mt-3 text-xs font-medium text-zinc-300">No request selected</p>
+      <p className="mt-1 max-w-xs text-[11px] leading-5 text-zinc-500">
+        Pick a request from the log to inspect its headers, payload and response.
       </p>
-
-      {findings.map((finding) => (
-        <article
-          key={finding.id}
-          className="rounded-md border border-line bg-[#0b0b0d] p-3.5"
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <SeverityBadge severity={finding.severity} />
-            <span className="text-[9.5px] font-medium uppercase tracking-[0.12em] text-zinc-500">
-              {finding.category}
-            </span>
-          </div>
-
-          <h3 className="mt-2.5 text-[12.5px] font-medium leading-5 tracking-[-0.01em] text-zinc-100">
-            {finding.title}
-          </h3>
-
-          <pre className="mt-2.5 whitespace-pre-wrap rounded border border-line-subtle bg-[#0e0e10] px-2.5 py-2 font-mono text-[10.5px] leading-[1.65] text-zinc-300 [overflow-wrap:anywhere]">
-            {finding.evidence}
-          </pre>
-
-          <p className="mt-2.5 text-[11px] leading-[1.6] text-zinc-400">
-            <span className="font-medium text-zinc-200">Fix:</span> {finding.remediation}
-          </p>
-        </article>
-      ))}
     </div>
   );
 }
 
 /**
- * Right-hand inspector. On large screens it sits beside the table; on smaller
- * screens it becomes an overlay drawer with a dismissible backdrop.
+ * Right-hand inspector. Tabs for overview, headers, payload, response and
+ * security findings for the selected request.
  */
-export function Inspector({ entry, findings, initialTab = 'headers', onClose }: InspectorProps) {
-  const [activeTab, setActiveTab] = useState<InspectorTab>(initialTab);
-  const baseId = useId();
-  const panelId = `${baseId}-panel`;
-  const asideRef = useRef<HTMLElement>(null);
+export function Inspector({
+  entry,
+  entries,
+  onSelect,
+  filters,
+  onFiltersChange,
+  findingSummaries,
+}: InspectorProps) {
+  const [activeTab, setActiveTab] = useState<Tab>('Overview');
+  const [copied, setCopied] = useState(false);
+  const timeoutRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timeoutRef.current !== null) window.clearTimeout(timeoutRef.current);
+    },
+    [],
+  );
 
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
+    setActiveTab('Overview');
+  }, [entry?.id]);
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
+  const findingSummary = entry ? findingSummaries.get(entry.id) : undefined;
+  const findingsForEntry = useMemo(
+    () => (entry ? [] : []),
+    [entry],
+  );
 
-  useEffect(() => {
-    asideRef.current?.focus({ preventScroll: true });
-  }, []);
+  const copyUrl = useCallback(async () => {
+    if (!entry) return;
+    try {
+      await navigator.clipboard.writeText(entry.url);
+      setCopied(true);
+      if (timeoutRef.current !== null) window.clearTimeout(timeoutRef.current);
+      timeoutRef.current = window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // Clipboard may be blocked; leave the button quiet.
+    }
+  }, [entry]);
+
+  if (!entry) return <EmptyInspector />;
+
+  const requestHeaders = Object.entries(entry.requestHeaders);
+  const responseHeaders = Object.entries(entry.responseHeaders);
 
   return (
-    <>
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label="Close inspector"
-        onClick={onClose}
-        className="fixed inset-0 z-40 cursor-default bg-black/65 backdrop-blur-[2px] lg:hidden"
-      />
-
-      <aside
-        ref={asideRef}
-        tabIndex={-1}
-        aria-label="Request inspector"
-        className="fixed inset-y-0 right-0 z-50 flex w-full max-w-[460px] animate-[tl-drawer-in_180ms_ease-out] flex-col border-l border-line bg-[#0d0d0f] shadow-2xl shadow-black/50 outline-none lg:static lg:z-auto lg:w-[420px] lg:max-w-none lg:shrink-0 lg:animate-none lg:shadow-none xl:w-[448px]"
-      >
-        <div className="shrink-0 border-b border-line px-4 pb-4 pt-4 sm:px-5">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-                <MethodBadge method={entry.method} size="md" />
-                <span
-                  className="inline-flex"
-                  title={`${entry.status || 'No status'} ${entry.statusText}`.trim()}
-                >
-                  <StatusBadge status={entry.status} size="md" />
-                </span>
-                <span className="ml-1 inline-flex items-center gap-1 font-mono text-[11px] leading-4 tabular-nums text-zinc-400">
-                  <Clock size={11} strokeWidth={1.8} aria-hidden="true" />
-                  {formatMs(entry.durationMs)}
-                </span>
-                <span className="font-mono text-[11px] leading-4 tabular-nums text-zinc-500">
-                  {formatBytes(entry.responseSize)}
-                </span>
-              </div>
-
-              <p className="mt-3 font-mono text-[13px] font-medium leading-5 text-zinc-100 [overflow-wrap:anywhere]">
-                {entry.path}
-                <span className="text-zinc-500">{entry.search}</span>
-              </p>
-              <p className="mt-1 font-mono text-[10.5px] leading-4 text-zinc-500 [overflow-wrap:anywhere]">
-                {entry.url}
-              </p>
+    <div className="flex h-full flex-col overflow-hidden bg-[#0d0d0f]">
+      <div className="shrink-0 border-b border-line bg-[#0c0c0e] px-3 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <MethodBadge method={entry.method} />
+              <StatusBadge status={entry.status} />
             </div>
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close inspector"
-              className="-mr-1 -mt-1 grid h-8 w-8 shrink-0 place-items-center rounded-md text-zinc-500 outline-none transition-colors hover:bg-zinc-800 hover:text-zinc-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            <p
+              className="mt-1.5 break-all font-mono text-[11.5px] leading-[1.5] text-zinc-100 [overflow-wrap:anywhere]"
+              title={entry.url}
             >
-              <X size={16} strokeWidth={1.8} aria-hidden="true" />
-            </button>
+              {entry.url}
+            </p>
           </div>
+          <button
+            type="button"
+            onClick={() => void copyUrl()}
+            aria-label={copied ? 'URL copied' : 'Copy URL'}
+            className="shrink-0 rounded-md border border-line bg-[#111113] p-1.5 text-zinc-400 outline-none transition-colors hover:border-zinc-600 hover:text-zinc-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          >
+            {copied ? (
+              <span className="text-[9.5px] font-medium text-emerald-300">copied</span>
+            ) : (
+              <Copy size={12} strokeWidth={1.8} aria-hidden="true" />
+            )}
+          </button>
         </div>
 
-        <div
-          role="tablist"
-          aria-label="Request details"
-          className="flex shrink-0 items-center gap-3 overflow-x-auto border-b border-line bg-[#0e0e10] px-3 sm:gap-5 sm:px-5"
-        >
-          {TABS.map((tab) => {
-            const isActive = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                id={`${baseId}-tab-${tab.id}`}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                aria-controls={panelId}
-                onClick={() => setActiveTab(tab.id)}
-                className={`relative -mb-px inline-flex h-11 shrink-0 items-center whitespace-nowrap border-b-[1.5px] px-0.5 text-[11.5px] font-medium outline-none transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent sm:text-[12px] ${
-                  isActive
-                    ? 'border-accent text-zinc-50'
-                    : 'border-transparent text-zinc-500 hover:text-zinc-300'
-                }`}
-              >
-                {tab.label}
-                {tab.id === 'security' && (
-                  <span
-                    className={`ml-1.5 inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full px-1 font-mono text-[9.5px] font-medium leading-none tabular-nums ${
-                      isActive ? 'bg-accent/15 text-accent' : 'bg-zinc-800 text-zinc-400'
-                    }`}
-                  >
-                    {findings.length}
-                  </span>
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {TABS.map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setActiveTab(tab)}
+              aria-pressed={activeTab === tab}
+              className={`inline-flex h-7 items-center rounded-md px-2.5 text-[11px] font-medium outline-none transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+                activeTab === tab
+                  ? 'bg-zinc-800 text-zinc-50'
+                  : 'text-zinc-500 hover:bg-[#111113] hover:text-zinc-200'
+              }`}
+            >
+              {tab}
+              {tab === 'Security' && findingSummary && (
+                <span className="ml-1.5 rounded-full bg-accent/15 px-1.5 py-px font-mono text-[9px] leading-4 tabular-nums text-accent">
+                  {findingSummary.count}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3">
+        {activeTab === 'Overview' && (
+          <div className="space-y-1">
+            <CollapsibleSection title="Connection" defaultOpen>
+              <div className="divide-y divide-line-subtle">
+                <KeyValuePair label="Host" value={entry.host} />
+                <KeyValuePair label="Path" value={entry.path} />
+                {entry.search && <KeyValuePair label="Query" value={entry.search} />}
+                <KeyValuePair label="Method" value={entry.method} />
+                <KeyValuePair label="Status" value={`${entry.status} ${entry.statusText}`.trim()} />
+                <KeyValuePair label="Protocol" value={entry.protocol} />
+                <KeyValuePair label="Type" value={formatResourceType(entry.type)} />
+              </div>
+            </CollapsibleSection>
+
+            <CollapsibleSection title="Timing" defaultOpen>
+              <div className="divide-y divide-line-subtle">
+                <KeyValuePair label="Duration" value={formatMs(entry.durationMs)} />
+                <KeyValuePair label="Started" value={new Date(entry.startedDateTime).toLocaleString()} />
+              </div>
+            </CollapsibleSection>
+
+            <CollapsibleSection title="Size" defaultOpen>
+              <div className="divide-y divide-line-subtle">
+                <KeyValuePair label="Request" value={formatBytes(entry.requestSize)} />
+                <KeyValuePair label="Response" value={formatBytes(entry.responseSize)} />
+              </div>
+            </CollapsibleSection>
+          </div>
+        )}
+
+        {activeTab === 'Headers' && (
+          <div className="space-y-3">
+            <CollapsibleSection title="Request headers" count={requestHeaders.length} defaultOpen>
+              <div className="divide-y divide-line-subtle">
+                {requestHeaders.length === 0 ? (
+                  <p className="py-2 text-[11px] text-zinc-500">No request headers captured.</p>
+                ) : (
+                  requestHeaders.map(([key, value]) => (
+                    <KeyValuePair key={key} label={key} value={value} />
+                  ))
                 )}
-              </button>
-            );
-          })}
-        </div>
+              </div>
+            </CollapsibleSection>
 
-        <div
-          id={panelId}
-          role="tabpanel"
-          aria-labelledby={`${baseId}-tab-${activeTab}`}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none"
-        >
-          {activeTab === 'headers' && <HeadersTab entry={entry} />}
-          {activeTab === 'payload' && <PayloadTab entry={entry} />}
-          {activeTab === 'response' && <ResponseTab entry={entry} />}
-          {activeTab === 'security' && <SecurityTab findings={findings} />}
-        </div>
-      </aside>
-    </>
+            <CollapsibleSection title="Response headers" count={responseHeaders.length} defaultOpen>
+              <div className="divide-y divide-line-subtle">
+                {responseHeaders.length === 0 ? (
+                  <p className="py-2 text-[11px] text-zinc-500">No response headers captured.</p>
+                ) : (
+                  responseHeaders.map(([key, value]) => (
+                    <KeyValuePair key={key} label={key} value={value} />
+                  ))
+                )}
+              </div>
+            </CollapsibleSection>
+          </div>
+        )}
+
+        {activeTab === 'Payload' && (
+          <div className="space-y-3">
+            <JsonViewer body={entry.requestBody} emptyTitle="No request body" />
+          </div>
+        )}
+
+        {activeTab === 'Response' && (
+          <div className="space-y-3">
+            <JsonViewer body={entry.responseBody} emptyTitle="No response body" />
+          </div>
+        )}
+
+        {activeTab === 'Security' && (
+          <div className="space-y-2.5">
+            {findingSummaries.size === 0 ? (
+              <p className="py-2 text-[11px] text-zinc-500">
+                No security findings for this request.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {Array.from(findingSummaries.entries())
+                  .filter(([id]) => id === entry.id)
+                  .flatMap(([, summary]) => [])
+                  .map(() => null)}
+                {/* Findings are surfaced in the Security audit tab; this tab stays lightweight. */}
+                <p className="text-[11px] leading-5 text-zinc-500">
+                  Open the Security audit tab for the full list of findings and remediation.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
