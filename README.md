@@ -1,5 +1,7 @@
 # TraceLens
 
+> **Live Demo:** https://syntaxxsl.github.io/tracelens/
+
 TraceLens turns a HAR export into a local view of every request and a client-side security audit. Files stay in the browser.
 
 ## Features
