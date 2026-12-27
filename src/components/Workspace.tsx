@@ -1,291 +1,218 @@
-import { Activity, ArrowLeft, ShieldCheck } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { TrafficEntry } from '../types/har';
-import type {
-  EntryFindingSummary,
-  SecurityAnalysis,
-  SecurityFinding,
-} from '../types/security';
-import { parseHarFile } from '../utils/harParser';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertTriangle } from 'lucide-react';
+import type { LoadedDataset, TrafficFilters } from '../types/har';
+import type { SecurityFinding, WorkspaceView } from '../types/security';
+import { DEFAULT_FILTERS, filterTraffic, hasActiveFilters } from '../utils/filter';
 import {
-  buildExportCsv,
-  buildExportJson,
-  downloadTextFile,
-} from '../utils/exportTraffic';
-import { analyzeSecurity } from '../utils/securityAnalyzer';
-import { filterEntries, type FilterState } from '../utils/filterEntries';
+  analyzeSecurity,
+  summarizeFindingsByEntry,
+} from '../utils/securityAnalyzer';
+import { Inspector, type InspectorTab } from './Inspector';
 import { RequestTable } from './RequestTable';
-import { Inspector } from './Inspector';
+import { SecurityAudit } from './SecurityAudit';
 import { TopBar } from './TopBar';
 import { WaterfallView } from './WaterfallView';
-import { SecurityAudit } from './SecurityAudit';
-import type { SecuritySeverity } from '../types/security';
+import { exportJsonReport, exportMarkdownReport } from '../utils/reportExporter';
 
 interface WorkspaceProps {
-  file: File;
-  onBack: () => void;
+  dataset: LoadedDataset;
+  onClear: () => void;
 }
 
-const INITIAL_FILTERS: FilterState = {
-  search: '',
-  method: 'ALL',
-  status: 'ALL',
-  minDurationMs: 0,
-};
-
-const EMPTY_ANALYSIS: SecurityAnalysis = {
-  findings: [],
-  score: 100,
-  counts: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
-};
+const EMPTY_FINDINGS: SecurityFinding[] = [];
 
 /**
- * Main workspace. Owns the parsed capture, filters, selection and derived
- * security analysis. Switches between the request inspector and the audit view.
+ * Loaded-capture workspace. Holds local view state only: request filters,
+ * selected request, active view and the tab used when opening the inspector.
  */
-export function Workspace({ file, onBack }: WorkspaceProps) {
-  const [entries, setEntries] = useState<TrafficEntry[]>([]);
-  const [fileName, setFileName] = useState(file.name);
-  const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+export function Workspace({ dataset, onClear }: WorkspaceProps) {
+  const { traffic, fileName, source } = dataset;
+
+  const [activeView, setActiveView] = useState<WorkspaceView>('requests');
+  const [filters, setFilters] = useState<TrafficFilters>(() => ({ ...DEFAULT_FILTERS }));
   const [findingsOnly, setFindingsOnly] = useState(false);
-  const [view, setView] = useState<'inspector' | 'audit'>('inspector');
-  const [analysis, setAnalysis] = useState<SecurityAnalysis>(EMPTY_ANALYSIS);
-  const abortRef = useRef<AbortController | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [inspectorInitialTab, setInspectorInitialTab] = useState<InspectorTab>('headers');
 
-  const loadFile = useCallback(
-    async (target: File) => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      setIsLoading(true);
-      setError(null);
-      setEntries([]);
-      setSelectedId(null);
-      setFilters(INITIAL_FILTERS);
-      setFindingsOnly(false);
-      setView('inspector');
+  const security = useMemo(() => analyzeSecurity(traffic.entries), [traffic.entries]);
 
-      try {
-        const parsed = await parseHarFile(target);
-        if (controller.signal.aborted) return;
-        setEntries(parsed.entries);
-        setFileName(parsed.fileName);
-        setAnalysis(analyzeSecurity(parsed.entries));
-        setSelectedId(parsed.entries[0]?.id ?? null);
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : 'Failed to parse HAR file.');
-      } finally {
-        if (!controller.signal.aborted) setIsLoading(false);
-      }
-    },
-    [],
+  const findingSummaries = useMemo(
+    () => summarizeFindingsByEntry(security.findings),
+    [security.findings],
   );
 
-  useEffect(() => {
-    void loadFile(file);
-    return () => abortRef.current?.abort();
-  }, [file, loadFile]);
+  const findingsByEntry = useMemo(() => {
+    const map = new Map<string, SecurityFinding[]>();
+    for (const finding of security.findings) {
+      const bucket = map.get(finding.entryId);
+      if (bucket) bucket.push(finding);
+      else map.set(finding.entryId, [finding]);
+    }
+    return map;
+  }, [security.findings]);
+
+  const methods = useMemo(
+    () =>
+      Array.from(new Set(traffic.entries.map((entry) => entry.method))).sort((left, right) =>
+        left.localeCompare(right),
+      ),
+    [traffic.entries],
+  );
+
+  const textFilteredEntries = useMemo(
+    () => filterTraffic(traffic.entries, filters),
+    [traffic.entries, filters],
+  );
 
   const filteredEntries = useMemo(
-    () => filterEntries(entries, filters, findingsOnly, analysis.findings),
-    [entries, filters, findingsOnly, analysis.findings],
+    () =>
+      findingsOnly
+        ? textFilteredEntries.filter((entry) => findingSummaries.has(entry.id))
+        : textFilteredEntries,
+    [textFilteredEntries, findingsOnly, findingSummaries],
+  );
+
+  const selectedEntry = useMemo(
+    () => filteredEntries.find((entry) => entry.id === selectedId) ?? null,
+    [filteredEntries, selectedId],
   );
 
   const maxDurationMs = useMemo(
-    () => Math.max(...filteredEntries.map((entry) => entry.durationMs), 1),
-    [filteredEntries],
+    () => traffic.entries.reduce((maximum, entry) => Math.max(maximum, entry.durationMs), 0),
+    [traffic.entries],
   );
 
-  const findingSummaries = useMemo(() => {
-    const summaries = new Map<string, EntryFindingSummary>();
-    for (const finding of analysis.findings) {
-      const existing = summaries.get(finding.entryId);
-      if (existing) {
-        existing.count += 1;
-        if (finding.severity === 'critical' || finding.severity === 'high') {
-          existing.highestSeverity = finding.severity;
-        }
-      } else {
-        summaries.set(finding.entryId, {
-          count: 1,
-          highestSeverity: finding.severity,
-        });
-      }
+  // If a filter hides the inspected request, close the inspector as well.
+  useEffect(() => {
+    if (selectedId !== null && !filteredEntries.some((entry) => entry.id === selectedId)) {
+      setSelectedId(null);
     }
-    return summaries;
-  }, [analysis.findings]);
+  }, [filteredEntries, selectedId]);
 
-  const selectedEntry = useMemo(
-    () => entries.find((entry) => entry.id === selectedId) ?? null,
-    [entries, selectedId],
-  );
+  const resetFilters = useCallback(() => {
+    setFilters({ ...DEFAULT_FILTERS });
+    setFindingsOnly(false);
+  }, []);
 
-  const openFindingsCount = analysis.findings.filter(
-    (finding) => finding.status === 'open',
-  ).length;
+  const closeInspector = useCallback(() => setSelectedId(null), []);
 
-  const exportJson = () => {
-    downloadTextFile(
-      `${fileName.replace(/\.har$/i, '')}-filtered.json`,
-      buildExportJson(filteredEntries),
-      'application/json;charset=utf-8',
-    );
-  };
+  const handleExportMarkdown = useCallback(() => {
+    exportMarkdownReport({ traffic, security, fileName });
+  }, [traffic, security, fileName]);
 
-  const exportCsv = () => {
-    downloadTextFile(
-      `${fileName.replace(/\.har$/i, '')}-filtered.csv`,
-      buildExportCsv(filteredEntries),
-      'text/csv;charset=utf-8',
-    );
-  };
+  const handleExportJson = useCallback(() => {
+    exportJsonReport({ traffic, security, fileName });
+  }, [traffic, security, fileName]);
 
-  if (isLoading) {
-    return (
-      <div className="flex h-dvh items-center justify-center bg-canvas text-zinc-400">
-        <div className="flex items-center gap-3">
-          <Activity size={16} strokeWidth={1.8} className="animate-pulse text-accent" aria-hidden="true" />
-          <span className="text-[13px]">Parsing capture…</span>
-        </div>
-      </div>
-    );
-  }
+  const selectEntry = useCallback((id: string) => {
+    setInspectorInitialTab('headers');
+    setSelectedId(id);
+  }, []);
 
-  if (error) {
-    return (
-      <div className="flex h-dvh flex-col items-center justify-center gap-4 bg-canvas px-6 text-center">
-        <p className="text-sm font-medium text-zinc-100">Could not load this HAR file</p>
-        <p className="max-w-md text-[13px] leading-6 text-zinc-400">{error}</p>
-        <button
-          type="button"
-          onClick={onBack}
-          className="inline-flex h-9 items-center gap-2 rounded-md border border-line bg-[#111113] px-3.5 text-[12px] font-medium text-zinc-200 outline-none transition-colors hover:border-zinc-600 hover:bg-zinc-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-        >
-          <ArrowLeft size={13} strokeWidth={1.8} aria-hidden="true" />
-          Back to start
-        </button>
-      </div>
-    );
-  }
+  const changeView = useCallback((view: WorkspaceView) => {
+    setActiveView(view);
+    setSelectedId(null);
+  }, []);
 
-  const severity: SecuritySeverity =
-    analysis.counts.critical > 0
-      ? 'critical'
-      : analysis.counts.high > 0
-        ? 'high'
-        : analysis.counts.medium > 0
-          ? 'medium'
-          : analysis.counts.low > 0
-            ? 'low'
-            : 'info';
-
-  const handleOpenFinding = (finding: SecurityFinding) => {
+  const openFinding = useCallback((finding: SecurityFinding) => {
+    // Clear request filters so the affected request is always visible.
+    setFilters({ ...DEFAULT_FILTERS });
+    setFindingsOnly(false);
+    setActiveView('requests');
+    setInspectorInitialTab('security');
     setSelectedId(finding.entryId);
-    setView('inspector');
-  };
+  }, []);
+
+  const activeFilters = hasActiveFilters(filters) || findingsOnly;
+  const skippedCount = traffic.skippedEntries;
+  const selectedFindings = selectedEntry
+    ? (findingsByEntry.get(selectedEntry.id) ?? EMPTY_FINDINGS)
+    : EMPTY_FINDINGS;
 
   return (
-    <div className="flex h-dvh flex-col bg-canvas text-zinc-100">
+    <div className="flex h-dvh flex-col overflow-hidden bg-canvas text-zinc-100">
       <TopBar
+        summary={traffic.summary}
+        security={security}
         fileName={fileName}
-        entryCount={entries.length}
-        severity={severity}
-        openFindingsCount={openFindingsCount}
+        source={source}
+        activeView={activeView}
+        filters={filters}
+        methods={methods}
+        visibleCount={filteredEntries.length}
+        totalCount={traffic.entries.length}
+        activeFilters={activeFilters}
         findingsOnly={findingsOnly}
-        onToggleFindingsOnly={() => setFindingsOnly((value) => !value)}
-        onNewFile={onBack}
-        onExportJson={exportJson}
-        onExportCsv={exportCsv}
+        onExportMarkdown={handleExportMarkdown}
+        onExportJson={handleExportJson}
+        onViewChange={changeView}
+        onFiltersChange={setFilters}
+        onFindingsOnlyChange={setFindingsOnly}
+        onResetFilters={resetFilters}
+        onClear={onClear}
       />
 
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <div className="flex shrink-0 border-b border-line bg-[#0c0c0e]">
-            <button
-              type="button"
-              onClick={() => setView('inspector')}
-              aria-pressed={view === 'inspector'}
-              className={`inline-flex h-9 items-center gap-2 border-r border-line px-4 text-[11.5px] font-medium outline-none transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent ${
-                view === 'inspector'
-                  ? 'bg-canvas text-zinc-100'
-                  : 'bg-[#0c0c0e] text-zinc-500 hover:text-zinc-200'
-              }`}
-            >
-              <Activity size={12} strokeWidth={1.8} aria-hidden="true" />
-              Inspector
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('audit')}
-              aria-pressed={view === 'audit'}
-              className={`inline-flex h-9 items-center gap-2 px-4 text-[11.5px] font-medium outline-none transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent ${
-                view === 'audit'
-                  ? 'bg-canvas text-zinc-100'
-                  : 'bg-[#0c0c0e] text-zinc-500 hover:text-zinc-200'
-              }`}
-            >
-              <ShieldCheck size={12} strokeWidth={1.8} aria-hidden="true" />
-              Security audit
-              {openFindingsCount > 0 && (
-                <span className="rounded-full bg-accent/15 px-1.5 py-px font-mono text-[9.5px] leading-4 tabular-nums text-accent">
-                  {openFindingsCount}
-                </span>
-              )}
-            </button>
-          </div>
-
-          {view === 'inspector' ? (
-            <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col border-r border-line">
-                <RequestTable
-                  entries={filteredEntries}
-                  selectedId={selectedId}
-                  maxDurationMs={maxDurationMs}
-                  filtersActive={
-                    filters.search !== '' ||
-                    filters.method !== 'ALL' ||
-                    filters.status !== 'ALL' ||
-                    filters.minDurationMs > 0 ||
-                    findingsOnly
-                  }
-                  findingsOnly={findingsOnly}
-                  findingSummaries={findingSummaries}
-                  onSelect={setSelectedId}
-                  onResetFilters={() => {
-                    setFilters(INITIAL_FILTERS);
-                    setFindingsOnly(false);
-                  }}
-                />
-              </div>
-
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col border-t border-line lg:border-t-0">
-                <Inspector
-                  entry={selectedEntry}
-                  entries={entries}
-                  onSelect={setSelectedId}
-                  filters={filters}
-                  onFiltersChange={setFilters}
-                  findingSummaries={findingSummaries}
-                />
-              </div>
-            </div>
-          ) : (
-            <SecurityAudit
-              analysis={analysis}
-              entries={entries}
-              onOpenFinding={handleOpenFinding}
-            />
-          )}
+      {skippedCount > 0 && (
+        <div
+          role="status"
+          className="flex shrink-0 items-center gap-2 border-b border-amber-500/20 bg-amber-500/[0.06] px-4 py-2 text-[11px] leading-5 text-amber-200/90 xl:px-5"
+        >
+          <AlertTriangle size={13} strokeWidth={1.8} className="shrink-0" aria-hidden="true" />
+          Skipped {skippedCount} malformed {skippedCount === 1 ? 'entry' : 'entries'} while
+          reading this HAR file.
         </div>
+      )}
 
-        <aside className="hidden h-full w-[300px] shrink-0 border-l border-line bg-[#0c0c0e] xl:block">
-          <WaterfallView entries={filteredEntries} selectedId={selectedId} onSelect={setSelectedId} />
-        </aside>
-      </div>
+      <main className="relative flex min-h-0 flex-1 overflow-hidden">
+        {activeView === 'audit' ? (
+          <SecurityAudit
+            analysis={security}
+            entries={traffic.entries}
+            onOpenFinding={openFinding}
+          />
+        ) : activeView === 'waterfall' ? (
+          <>
+            <WaterfallView
+              entries={filteredEntries}
+              selectedId={selectedEntry ? selectedId : null}
+              onSelect={selectEntry}
+            />
+
+            {selectedEntry && (
+              <Inspector
+                key={selectedEntry.id}
+                entry={selectedEntry}
+                findings={selectedFindings}
+                initialTab={inspectorInitialTab}
+                onClose={closeInspector}
+              />
+            )}
+          </>
+        ) : (
+          <>
+            <RequestTable
+              entries={filteredEntries}
+              selectedId={selectedEntry ? selectedId : null}
+              maxDurationMs={maxDurationMs}
+              filtersActive={activeFilters}
+              findingsOnly={findingsOnly}
+              findingSummaries={findingSummaries}
+              onSelect={selectEntry}
+              onResetFilters={resetFilters}
+            />
+
+            {selectedEntry && (
+              <Inspector
+                key={selectedEntry.id}
+                entry={selectedEntry}
+                findings={selectedFindings}
+                initialTab={inspectorInitialTab}
+                onClose={closeInspector}
+              />
+            )}
+          </>
+        )}
+      </main>
     </div>
   );
 }
